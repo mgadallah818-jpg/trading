@@ -1,0 +1,23 @@
+[Unit]
+Description=Chart Viewer 24/7 Market & AI Signal Updater
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=trader
+Group=trader
+WorkingDirectory=/var/www/trader
+EnvironmentFile=/etc/trader.env
+ExecStart=/var/www/trader/.venv/bin/python /var/www/trader/chart_viewer_all.py --updater
+Restart=always
+RestartSec=10
+Nice=10
+CPUWeight=30
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+MemoryHigh=900M
+MemoryMax=1200M
+
+[Install]
+WantedBy=multi-user.target

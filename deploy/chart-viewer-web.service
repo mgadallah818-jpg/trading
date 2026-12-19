@@ -1,0 +1,22 @@
+[Unit]
+Description=Chart Viewer Private Streamlit Web App
+After=network.target chart-viewer-updater.service
+
+[Service]
+Type=simple
+User=trader
+Group=trader
+WorkingDirectory=/var/www/trader
+EnvironmentFile=/etc/trader.env
+ExecStart=/var/www/trader/.venv/bin/streamlit run /var/www/trader/chart_viewer_all.py --server.address 127.0.0.1 --server.port 8501 --server.headless true --browser.gatherUsageStats false
+Restart=always
+RestartSec=5
+Nice=10
+CPUWeight=30
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+MemoryHigh=1200M
+MemoryMax=1600M
+
+[Install]
+WantedBy=multi-user.target
