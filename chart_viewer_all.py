@@ -5585,6 +5585,7 @@ def run_updater():
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
+    parser.add_argument("--updater", action="store_true", help="run headless 24/7 updater")
     parser.add_argument("--once", action="store_true", help="update once and exit")
     parser.add_argument("--full", action="store_true", help="with --once: also refresh company lists and all history")
     parser.add_argument("--markets", help="comma separated: " + ",".join(MARKETS))
