@@ -169,6 +169,44 @@ INDICES = {
 
 US_MARKET_INDEX = "^GSPC"
 
+SAUDI_FALLBACK = {
+    "1010.SR": "Riyad Bank",
+    "1020.SR": "Bank AlJazira",
+    "1050.SR": "Banque Saudi Fransi",
+    "1060.SR": "Saudi Awwal Bank",
+    "1080.SR": "Arab National Bank",
+    "1111.SR": "Saudi Tadawul Group Holding Co.",
+    "1120.SR": "Al Rajhi Banking and Investment Corp.",
+    "1140.SR": "Bank Albilad",
+    "1150.SR": "Alinma Bank",
+    "1180.SR": "The Saudi National Bank",
+    "1211.SR": "Saudi Arabian Mining Co. (Ma'aden)",
+    "2010.SR": "Saudi Basic Industries Corp. (SABIC)",
+    "2020.SR": "SABIC Agri-Nutrients Co.",
+    "2082.SR": "ACWA Power Co.",
+    "2222.SR": "Saudi Arabian Oil Co. (Saudi Aramco)",
+    "2280.SR": "Almarai Co.",
+    "2290.SR": "Yanbu National Petrochemical Co.",
+    "2350.SR": "Saudi Kayan Petrochemical Co.",
+    "2380.SR": "Rabigh Refining and Petrochemical Co.",
+    "4001.SR": "Abdullah Al Othaim Markets Co.",
+    "4002.SR": "Mouwasat Medical Services Co.",
+    "4013.SR": "Dr. Sulaiman Al Habib Medical Services Group",
+    "4030.SR": "National Shipping Company of Saudi Arabia (Bahri)",
+    "4190.SR": "Jarir Marketing Co.",
+    "4200.SR": "Aldrees Petroleum and Transport Services Co.",
+    "4280.SR": "Kingdom Holding Co.",
+    "5110.SR": "Saudi Electricity Co.",
+    "7010.SR": "Saudi Telecom Co. (stc)",
+    "7020.SR": "Etihad Etisalat Co. (Mobily)",
+    "7030.SR": "Mobile Telecommunications Company Saudi Arabia",
+    "7200.SR": "Al Moammar Information Systems Co.",
+    "7202.SR": "Arabian Internet and Communications Services Co.",
+    "7203.SR": "Elm Co.",
+    "8010.SR": "The Company for Cooperative Insurance (Tawuniya)",
+    "8210.SR": "Bupa Arabia for Cooperative Insurance Co.",
+}
+
 EGYPT_FALLBACK = {
     "COMI.CA": "Commercial International Bank (CIB)",
     "HRHO.CA": "EFG Holding",
@@ -327,10 +365,15 @@ def is_english_name(name):
 
 
 def english_fallback(market, companies):
-    if market != "Egypt":
+    fallback = (
+        SAUDI_FALLBACK if market == "Saudi"
+        else EGYPT_FALLBACK if market == "Egypt"
+        else None
+    )
+    if not fallback:
         return companies
     return {
-        s: (EGYPT_FALLBACK[s] if not is_english_name(n) and s in EGYPT_FALLBACK else n)
+        s: (fallback[s] if not is_english_name(n) and s in fallback else n)
         for s, n in companies.items()
     }
 
@@ -680,6 +723,14 @@ class Database:
                 (symbol,)
             ).fetchone()
         return row[0] if row and row[0] else None
+
+    def symbol_price_count(self, symbol):
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*) FROM prices WHERE symbol=?",
+                (symbol,)
+            ).fetchone()
+        return int(row[0]) if row and row[0] else 0
 
     def load_prices(self, symbol):
         with self.lock:
@@ -1113,6 +1164,8 @@ class Database:
 
     def company_list(self, market):
         companies, _ = stored_company_list(self, market)
+        if not companies and market == "Saudi":
+            companies = {**INDICES.get(market, {}), **SAUDI_FALLBACK}
         if not companies and market == "Egypt":
             companies = {**INDICES.get(market, {}), **EGYPT_FALLBACK}
         if not companies and market == "USA":
@@ -1499,24 +1552,61 @@ def _argaam_rows(soup):
     return found
 
 
+def get_saudi_companies_yahoo():
+    """Fallback Saudi company directory (Tadawul + Nomu) via Yahoo Finance Screener API."""
+    query = yf.EquityQuery("eq", ["exchange", "SAU"])
+    companies = {}
+    offset = 0
+    page_size = 250
+    while offset < 2000:
+        result = yf.screen(query, offset=offset, size=page_size)
+        quotes = (result or {}).get("quotes") or []
+        if not quotes:
+            break
+        for q in quotes:
+            symbol = str(q.get("symbol") or "").strip().upper()
+            if not re.fullmatch(r"\d{4}\.SR", symbol):
+                continue
+            name = (
+                q.get("longName")
+                or q.get("shortName")
+                or q.get("displayName")
+                or ""
+            )
+            name = SAUDI_NAME_NOTE.sub("", str(name)).strip()
+            if name:
+                companies[symbol] = name
+        total = int((result or {}).get("total") or 0)
+        offset += len(quotes)
+        if len(quotes) < page_size or (total and offset >= total):
+            break
+    if len(companies) < 50:
+        raise ValueError(f"only {len(companies)} Saudi companies found via Yahoo Finance")
+    return dict(sorted(companies.items()))
+
+
 def get_saudi_companies(url=ARGAAM_URL):
-    """Main market AND the Nomu parallel market (a separate Argaam page)."""
+    """Main market AND the Nomu parallel market (Argaam primary, Yahoo Screener fallback)."""
     headers = {"User-Agent": "Mozilla/5.0"}
     companies, problems = {}, []
-    for suffix in ARGAAM_MARKET_PAGES:
-        try:
-            response = requests.get(url + suffix, headers=headers, timeout=30)
-            response.raise_for_status()
-            companies.update(_argaam_rows(make_soup(response.text)))
-        except Exception as error:
-            if suffix == "":
-                raise
-            problems.append(f"{suffix}: {error}")
-    if problems:
-        print("[saudi] some market pages could not be read: " + "; ".join(problems), flush=True)
-    if len(companies) < 50:
+    try:
+        for suffix in ARGAAM_MARKET_PAGES:
+            try:
+                response = requests.get(url + suffix, headers=headers, timeout=20)
+                response.raise_for_status()
+                companies.update(_argaam_rows(make_soup(response.text)))
+            except Exception as error:
+                if suffix == "":
+                    raise
+                problems.append(f"{suffix}: {error}")
+        if problems:
+            print("[saudi] some market pages could not be read: " + "; ".join(problems), flush=True)
+        if len(companies) >= 50:
+            return dict(sorted(companies.items()))
         raise ValueError(f"only {len(companies)} Saudi companies found")
-    return dict(sorted(companies.items()))
+    except Exception as argaam_error:
+        print(f"[saudi] Argaam unavailable ({argaam_error}) - using Yahoo Finance directory", flush=True)
+        return get_saudi_companies_yahoo()
 
 
 US_JUNK_NAMES = re.compile(
@@ -1918,6 +2008,48 @@ def _yahoo_wait():
         time.sleep(min(delay, 90))
 
 
+def _fetch_hourly_daily_fallback(ticker, symbol, start=None):
+    """Fallback for Yahoo indices (e.g. ^TASI.SR) whose 1d endpoint returns only 1 bar
+    while 1h history carries ~730 trading days."""
+    period = "730d"
+    if start is not None:
+        try:
+            days = max(5, (pd.Timestamp.now().normalize() - pd.Timestamp(start)).days + 5)
+            if days <= 28:
+                period = "1mo"
+            elif days <= 85:
+                period = "3mo"
+        except Exception:
+            period = "730d"
+    raw_1h = ticker.history(period=period, interval="1h", auto_adjust=False, actions=False)
+    if raw_1h is None or raw_1h.empty:
+        return pd.DataFrame(columns=ALL_COLS)
+    df_1h = raw_1h.copy()
+    if isinstance(df_1h.columns, pd.MultiIndex):
+        df_1h.columns = [c[0] if isinstance(c, tuple) else c for c in df_1h.columns]
+    df_1h = df_1h.loc[:, ~df_1h.columns.duplicated()]
+    for col in ALL_COLS:
+        if col not in df_1h.columns:
+            df_1h[col] = np.nan
+    df_1h = df_1h[ALL_COLS].copy()
+    idx = pd.to_datetime(df_1h.index)
+    if idx.tz is not None:
+        tz_name = MARKET_TZ.get(market_of(symbol), "UTC")
+        try:
+            idx = idx.tz_convert(tz_name).tz_localize(None)
+        except Exception:
+            idx = idx.tz_localize(None)
+    df_1h.index = idx
+    df_1h = df_1h[~df_1h.index.duplicated(keep="last")].sort_index()
+    for col in ALL_COLS:
+        df_1h[col] = pd.to_numeric(df_1h[col], errors="coerce")
+    daily = df_1h.resample("1D").agg(AGG).dropna(subset=PRICE_COLS)
+    daily = clean_dataframe(_normalize(daily))
+    if start is not None and not daily.empty:
+        daily = daily[daily.index >= pd.Timestamp(start).normalize()]
+    return daily
+
+
 def fetch_history(symbol, start=None):
     last_error = None
     for attempt in range(1, MAX_RETRIES + 1):
@@ -1927,6 +2059,13 @@ def fetch_history(symbol, start=None):
             options = dict(interval="1d", auto_adjust=False, actions=False)
             raw = ticker.history(start=start, **options) if start else ticker.history(period="max", **options)
             df = _normalize(raw)
+            if symbol.startswith("^") and ((not start and len(df) < 5) or (start and len(df) <= 1)):
+                try:
+                    alt = _fetch_hourly_daily_fallback(ticker, symbol, start=start)
+                    if len(alt) > len(df):
+                        return alt
+                except Exception:
+                    pass
             if df.empty and not start and attempt < MAX_RETRIES:
                 # Yahoo often answers a throttled request with an empty table
                 # instead of an error: never treat that as "no history" at once.
@@ -1980,6 +2119,8 @@ def fetch_histories_batch(symbols, chunk=40):
                 if frame is None:
                     continue
                 cleaned = clean_dataframe(_normalize(frame.dropna(how="all")))
+                if sym.startswith("^") and len(cleaned) < 5:
+                    continue
                 if not cleaned.empty:
                     out[sym] = cleaned
             except Exception:
@@ -1989,6 +2130,8 @@ def fetch_histories_batch(symbols, chunk=40):
 
 def get_history(db, symbol, prefetched=None):
     last = db.last_price_date(symbol)
+    if last is not None and symbol.startswith("^") and db.symbol_price_count(symbol) < 30:
+        last = None
     start = None
     if last is not None:
         start = (pd.Timestamp(last) - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
@@ -2586,6 +2729,9 @@ def load_company_list(db, market):
     except Exception as error:
         companies, _ = stored_company_list(db, market)
         note = " (offline: saved list)"
+        if not companies and market == "Saudi":
+            companies = dict(SAUDI_FALLBACK)
+            note = " (offline: built-in Tadawul list)"
         if not companies and market == "Egypt":
             companies = dict(EGYPT_FALLBACK)
             note = " (built-in list: the Egyptian page could not be read)"
@@ -2620,9 +2766,12 @@ def export_names(market, items, status=None, db=None):
         }
     todo = [s for s, n in items if not is_english_name(names.get(s, n))]
     if todo and market == "Saudi":
+        for symbol, name in SAUDI_FALLBACK.items():
+            names.setdefault(symbol, name)
         try:
             for symbol, name in get_saudi_companies(ARGAAM_URL_EN).items():
-                names.setdefault(symbol, name)
+                if is_english_name(name):
+                    names.setdefault(symbol, name)
         except Exception:
             traceback.print_exc()
     elif todo and market == "Egypt":
@@ -2991,7 +3140,9 @@ def market_is_active(market):
 def store_english_names(db, market, companies):
     known = db.load_english_names()
     names = {}
-    if market == "Saudi":
+    if market == "Saudi" and any(
+        not is_english_name(n) for s, n in companies.items() if not s.startswith("^")
+    ):
         try:
             names.update(get_saudi_companies(ARGAAM_URL_EN))
         except Exception:
@@ -3007,6 +3158,8 @@ def store_english_names(db, market, companies):
             names[symbol] = name
         elif symbol in EGYPT_FALLBACK:
             names[symbol] = EGYPT_FALLBACK[symbol]
+        elif symbol in SAUDI_FALLBACK:
+            names[symbol] = SAUDI_FALLBACK[symbol]
         else:
             todo.append(symbol)
 
@@ -5127,12 +5280,13 @@ class Updater:
         if time.time() - self.last_fill.get(market, 0) < 600:
             return False
         today = time.strftime("%Y-%m-%d")
+        no_companies = market != "Metals" and not db.load_companies(market)
         daily_due = (
             db.get_setting(f"history_day_{market}", "") != today
             and not market_is_open(market)
         )
         missing = set(db.symbols_without_prices(market)) - db.history_backoff()
-        return bool(daily_due or missing)
+        return bool(no_companies or daily_due or missing)
 
     def _ai(self, market):
         model_id = self.db.latest_model_id(market)
@@ -5152,7 +5306,7 @@ class Updater:
         saved, _ = stored_company_list(db, market)
         if force or not saved or time.time() - stamp > 12 * 3600:
             companies, note, error = load_company_list(db, market)
-            if companies and not error and "offline" not in note:
+            if companies and not error and "offline" not in note and "built-in" not in note:
                 db.set_setting(f"companies_ts_{market}", time.time())
                 try:
                     store_english_names(db, market, companies)
@@ -5214,13 +5368,19 @@ class Updater:
                               + (" ..." if len(bad) > 25 else ""), flush=True)
 
                 if history_all and not stop():
-                    db.set_setting(f"history_day_{market}", today)
+                    if market == "Metals" or len(symbols) > len(INDICES.get(market, {})):
+                        db.set_setting(f"history_day_{market}", today)
                     try:
                         self.say(f"{label}: prices / P/E", 0.0, market)
                         refresh_quotes(db, market, symbols, stop=stop)
                         db.rebuild_market(market)
                         resolve_predictions(db)
                         db.prune_bars()
+                    except Exception:
+                        traceback.print_exc()
+                elif targets and not stop() and db.load_market(market) is None:
+                    try:
+                        db.rebuild_market(market)
                     except Exception:
                         traceback.print_exc()
 
